@@ -16,6 +16,8 @@
     .\Win11-Datenschutz.ps1 -Apply -Preset All      # alle (auch optionale) setzen
     .\Win11-Datenschutz.ps1 -Apply -Only ad_id,se_web
     .\Win11-Datenschutz.ps1 -Restore latest         # letzte Sicherung zurueckspielen
+    .\Win11-Datenschutz.ps1 -BsiUpdate              # aktuelle BSI-Warnungen abrufen (-Notify: melden)
+    .\Win11-Datenschutz.ps1 -ShowBsi                # GUI im Reiter "BSI-Warnungen" oeffnen
 #>
 [CmdletBinding()]
 param(
@@ -25,22 +27,35 @@ param(
     [switch]$Status,
     [switch]$List,
     [string]$Restore,
-    [switch]$NoRestorePoint
+    [switch]$NoRestorePoint,
+    [switch]$BsiUpdate,   # BSI-Warnungen abrufen (fuer die geplante Aufgabe)
+    [switch]$Notify,      # mit -BsiUpdate: bei neuen wichtigen Warnungen benachrichtigen
+    [switch]$ShowBsi      # GUI direkt im Tab "BSI-Warnungen" oeffnen
 )
 
 $ErrorActionPreference = 'Stop'
 $AppName  = 'Win11-Datenschutz'
-$Version  = '1.0'
+$Version  = '1.1'
 $DataDir  = Join-Path $env:ProgramData $AppName
 $LogFile  = Join-Path $DataDir 'log.txt'
 $script:LogBox = $null
+
+# BSI Warn- und Informationsdienst (WID) - oeffentlicher RSS-Feed der Sicherheitswarnungen
+$BsiFeedUrl   = 'https://wid.cert-bund.de/content/public/securityAdvisory/rss'
+$BsiPortalUrl = 'https://wid.cert-bund.de/portal/wid/securityadvisory'
+$UserDir      = Join-Path $env:LOCALAPPDATA $AppName       # pro Benutzer, auch ohne Adminrechte beschreibbar
+$BsiCacheFile = Join-Path $UserDir 'bsi-cache.json'
+$BsiFilterFile = Join-Path $UserDir 'bsi-filter.txt'
+$BsiTaskPath  = '\Win11-Datenschutz\'
+$BsiTaskName  = 'BSI-Warnungen pruefen'
+$BsiKeepDays  = 60
 
 # --------------------------------------------------------------------------------------------
 # Administratorrechte (fuer Aendern/Wiederherstellen/GUI)
 # --------------------------------------------------------------------------------------------
 $isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole(
     [Security.Principal.WindowsBuiltInRole]::Administrator)
-$guiMode = -not ($Apply -or $Status -or $List -or $Restore)
+$guiMode = -not ($Apply -or $Status -or $List -or $Restore -or $BsiUpdate)
 
 if (-not $isAdmin -and ($Apply -or $Restore -or $guiMode)) {
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass')
@@ -57,6 +72,7 @@ if (-not $isAdmin -and ($Apply -or $Restore -or $guiMode)) {
 }
 
 try { if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir -Force | Out-Null } } catch {}
+try { if (-not (Test-Path -LiteralPath $UserDir)) { New-Item -ItemType Directory -Path $UserDir -Force | Out-Null } } catch {}
 
 # --------------------------------------------------------------------------------------------
 # Hilfsfunktionen zur Definition
@@ -605,6 +621,230 @@ function Get-UserMismatch {
 }
 
 # --------------------------------------------------------------------------------------------
+# BSI-Warnungen (Warn- und Informationsdienst des BSI, WID)
+# Der RSS-Feed enthaelt nur die letzten ca. 250 Meldungen (1-2 Tage). Deshalb wird regelmaessig
+# abgerufen und lokal fuer $BsiKeepDays Tage gesammelt (bsi-cache.json im Benutzerprofil).
+# --------------------------------------------------------------------------------------------
+$BsiSevRank = @{ 'niedrig' = 1; 'mittel' = 2; 'hoch' = 3; 'kritisch' = 4 }
+$BsiTaskScript = Join-Path $UserDir 'Win11-Datenschutz.ps1'
+
+$BsiDefaultFilter = @'
+# Filter fuer die Ansicht "Relevant fuer Windows-PCs".
+# Eine Zeile = ein Suchbegriff im Produktnamen der BSI-Warnung (Gross-/Kleinschreibung egal).
+# Zeilen mit "-" am Anfang schliessen Treffer wieder aus. Zeilen mit # sind Kommentare.
+# Eigene Programme einfach ergaenzen und speichern.
+Windows
+Microsoft Edge
+Microsoft Office
+Microsoft 365 Apps
+Microsoft Outlook
+Microsoft Teams
+Microsoft Defender
+Microsoft .NET
+Visual C++
+OneDrive
+Chrome
+Firefox
+Thunderbird
+Adobe Acrobat
+Adobe Reader
+Oracle Java
+Java SE
+7-Zip
+WinRAR
+Zoom
+VLC
+LibreOffice
+Notepad++
+KeePass
+PuTTY
+-Azure
+-SQL Server
+-Exchange Server
+-SharePoint Server
+-Dynamics
+'@
+
+function Get-BsiFilter {
+    if (-not (Test-Path -LiteralPath $BsiFilterFile)) {
+        try { Set-Content -LiteralPath $BsiFilterFile -Value $BsiDefaultFilter -Encoding UTF8 } catch {}
+    }
+    $lines = if (Test-Path -LiteralPath $BsiFilterFile) { Get-Content -LiteralPath $BsiFilterFile -Encoding UTF8 } else { $BsiDefaultFilter -split "`r?`n" }
+    $inc = @(); $exc = @()
+    foreach ($l in $lines) {
+        $t = "$l".Trim()
+        if (-not $t -or $t.StartsWith('#')) { continue }
+        if ($t.StartsWith('-')) { $exc += $t.Substring(1).Trim() } else { $inc += $t }
+    }
+    [pscustomobject]@{ Include = $inc; Exclude = $exc }
+}
+
+function Test-BsiRelevant($Item, $Filter) {
+    $p = [string]$Item.Product
+    foreach ($x in $Filter.Exclude) { if ($x -and $p.IndexOf($x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $false } }
+    foreach ($x in $Filter.Include) { if ($x -and $p.IndexOf($x, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+    return $false
+}
+
+function Get-BsiRank($Item) { $r = $BsiSevRank[[string]$Item.Severity]; if ($r) { [int]$r } else { 0 } }
+
+function Read-BsiCache {
+    $c = [pscustomobject]@{ LastFetch = $null; Items = @() }
+    if (Test-Path -LiteralPath $BsiCacheFile) {
+        try {
+            $j = ConvertFrom-Json (Get-Content -LiteralPath $BsiCacheFile -Raw -Encoding UTF8)
+            $c.LastFetch = $j.LastFetch
+            if ($j.Items) { $c.Items = @($j.Items | ForEach-Object { $_ }) }
+        } catch {}
+    }
+    $c
+}
+
+function Save-BsiCache($Cache) {
+    ConvertTo-Json -InputObject $Cache -Depth 4 | Set-Content -LiteralPath $BsiCacheFile -Encoding UTF8
+}
+
+function Get-XmlText($Node, [string]$Name) {
+    $n = $Node.SelectSingleNode($Name)
+    if ($n) { $n.InnerText.Trim() } else { '' }
+}
+
+# Ruft den Feed ab, fuehrt ihn mit dem Zwischenspeicher zusammen und liefert neue/aktualisierte Eintraege.
+function Update-BsiCache {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $wc = New-Object System.Net.WebClient
+    $wc.Encoding = [System.Text.Encoding]::UTF8
+    $wc.Headers.Add('User-Agent', "$AppName/$Version")
+    try { $text = $wc.DownloadString($BsiFeedUrl) } finally { $wc.Dispose() }
+
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    $xml.LoadXml($text)
+
+    $cache = Read-BsiCache
+    $byId = @{}
+    foreach ($i in $cache.Items) { if ($i.Id) { $byId[[string]$i.Id] = $i } }
+    $changed = New-Object System.Collections.ArrayList
+
+    foreach ($n in $xml.SelectNodes('/rss/channel/item')) {
+        $title = Get-XmlText $n 'title'
+        $link  = Get-XmlText $n 'link'
+        $desc  = Get-XmlText $n 'description'
+        $sev   = (Get-XmlText $n 'category').ToLower()
+        $pub   = Get-XmlText $n 'pubDate'
+        if (-not $title) { continue }
+
+        $kind = 'NEU'; $rest = $title
+        if ($title -match '^\[(?<k>[^\]]+)\]\s*\[(?<s>[^\]]+)\]\s*(?<r>.*)$') {
+            $kind = $Matches['k']; $rest = $Matches['r']
+            if (-not $sev) { $sev = $Matches['s'].ToLower() }
+        }
+        $product = $rest
+        $ci = $rest.IndexOf(':')
+        if ($ci -gt 0) { $product = $rest.Substring(0, $ci).Trim() }
+        $id = if ($link -match 'name=([A-Za-z0-9\-]+)') { $Matches[1] } else { $title }
+        try { $date = [DateTimeOffset]::Parse($pub, [Globalization.CultureInfo]::InvariantCulture).LocalDateTime }
+        catch { $date = Get-Date }
+        $dateStr = $date.ToString('s')
+
+        $old = $byId[$id]
+        if ($old -and [string]::CompareOrdinal([string]$old.Date, $dateStr) -ge 0) { continue }
+
+        $item = [pscustomobject]@{
+            Id = $id; Kind = $kind; Severity = $sev; Product = $product; Title = $rest
+            Desc = $desc; Link = $link; Date = $dateStr; Notified = $false
+        }
+        $byId[$id] = $item
+        [void]$changed.Add($item)
+    }
+
+    $cut = (Get-Date).AddDays(-$BsiKeepDays).ToString('s')
+    $cache.Items = @($byId.Values | Where-Object { [string]::CompareOrdinal([string]$_.Date, $cut) -ge 0 } | Sort-Object Date -Descending)
+    $cache.LastFetch = (Get-Date).ToString('s')
+    Save-BsiCache $cache
+    return $changed
+}
+
+function Set-BsiAllSeen {
+    $c = Read-BsiCache
+    if (-not $c.Items.Count) { return }
+    foreach ($i in $c.Items) { $i.Notified = $true }
+    try { Save-BsiCache $c } catch {}
+}
+
+function Show-BsiNotification([object[]]$Items) {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $top = @($Items | Sort-Object { Get-BsiRank $_ } -Descending | Select-Object -First 3)
+    $txt = ($top | ForEach-Object { "[$($_.Severity)] $($_.Product)" }) -join "`n"
+    if ($Items.Count -gt 3) { $txt += "`n... und $($Items.Count - 3) weitere" }
+    $txt += "`nZum Anzeigen klicken."
+    if ($txt.Length -gt 250) { $txt = $txt.Substring(0, 247) + '...' }
+
+    $ni = New-Object System.Windows.Forms.NotifyIcon
+    $ni.Icon = [System.Drawing.SystemIcons]::Shield
+    $ni.Text = 'BSI-Sicherheitswarnungen'
+    $ni.BalloonTipTitle = "BSI: $($Items.Count) neue wichtige Sicherheitswarnung(en)"
+    $ni.BalloonTipText = $txt
+    $ni.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Warning
+    $script:BsiClicked = $false
+    $ni.Add_BalloonTipClicked({ $script:BsiClicked = $true })
+    $ni.Add_Click({ $script:BsiClicked = $true })
+    $ni.Visible = $true
+    $ni.ShowBalloonTip(20000)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt 30 -and -not $script:BsiClicked) {
+        [System.Windows.Forms.Application]::DoEvents()
+        Start-Sleep -Milliseconds 200
+    }
+    $ni.Visible = $false; $ni.Dispose()
+    if ($script:BsiClicked) {
+        Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -ShowBsi"
+    }
+}
+
+# Fuer die geplante Aufgabe: abrufen und bei neuen wichtigen (hoch/kritisch) und relevanten Warnungen melden
+function Invoke-BsiCheck([bool]$NotifyUser) {
+    $changed = @(Update-BsiCache)
+    $f = Get-BsiFilter
+    $cache = Read-BsiCache
+    $important = @($cache.Items | Where-Object { -not $_.Notified -and (Get-BsiRank $_) -ge 3 -and (Test-BsiRelevant $_ $f) })
+    foreach ($i in $cache.Items) { $i.Notified = $true }
+    Save-BsiCache $cache
+    Write-Host "BSI-Abruf: $($changed.Count) neu/aktualisiert, davon $($important.Count) wichtig und relevant."
+    if ($NotifyUser -and $important.Count) { Show-BsiNotification $important }
+}
+
+function Get-BsiTask { Get-ScheduledTask -TaskPath $BsiTaskPath -TaskName $BsiTaskName -ErrorAction SilentlyContinue }
+
+# Die Aufgabe startet eine Kopie des Skripts im Benutzerprofil - so funktioniert sie auch,
+# wenn der Programmordner verschoben oder geloescht wird.
+function Sync-BsiTaskScript {
+    if ($PSCommandPath -and ($PSCommandPath -ne $BsiTaskScript)) {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $BsiTaskScript -Force
+    }
+}
+
+function Install-BsiTask {
+    Sync-BsiTaskScript
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $act = New-ScheduledTaskAction -Execute 'powershell.exe' `
+        -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$BsiTaskScript`" -BsiUpdate -Notify"
+    $t1 = New-ScheduledTaskTrigger -Daily -At '09:00'
+    $t2 = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $t2.Delay = 'PT5M'
+    $pr = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $st = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -RunOnlyIfNetworkAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
+    Register-ScheduledTask -TaskPath $BsiTaskPath -TaskName $BsiTaskName -Action $act -Trigger @($t1, $t2) `
+        -Principal $pr -Settings $st -Force `
+        -Description 'Win11-Datenschutz: holt taeglich die Sicherheitswarnungen des BSI (WID) und meldet neue wichtige Warnungen.' | Out-Null
+}
+
+function Uninstall-BsiTask {
+    if (Get-BsiTask) { Unregister-ScheduledTask -TaskPath $BsiTaskPath -TaskName $BsiTaskName -Confirm:$false }
+}
+
+# --------------------------------------------------------------------------------------------
 # GUI
 # --------------------------------------------------------------------------------------------
 function Show-Gui {
@@ -699,9 +939,177 @@ function Show-Gui {
     $bottom.Controls.Add($desc)
     $bottom.Controls.Add($btns)
 
-    $form.Controls.Add($lv)
-    $form.Controls.Add($bottom)
-    $form.Controls.Add($head)
+    # Reiter: Einstellungen | BSI-Warnungen
+    $tabs = New-Object System.Windows.Forms.TabControl
+    $tabs.Dock = 'Fill'
+    $tabSet = New-Object System.Windows.Forms.TabPage
+    $tabSet.Text = 'Datenschutz-Einstellungen'
+    $tabBsi = New-Object System.Windows.Forms.TabPage
+    $tabBsi.Text = 'BSI-Warnungen'
+    $tabSet.Controls.Add($lv)
+    $tabSet.Controls.Add($bottom)
+    $tabSet.Controls.Add($head)
+    [void]$tabs.TabPages.Add($tabSet)
+    [void]$tabs.TabPages.Add($tabBsi)
+    $form.Controls.Add($tabs)
+
+    # ---------------- Reiter BSI-Warnungen ----------------
+    $bsiBar = New-Object System.Windows.Forms.FlowLayoutPanel
+    $bsiBar.Dock = 'Top'; $bsiBar.Height = (Px 44); $bsiBar.Padding = New-Object System.Windows.Forms.Padding((Px 4))
+    $bsiBar.WrapContents = $false
+
+    $bBsiFetch = New-Object System.Windows.Forms.Button
+    $bBsiFetch.Text = 'Jetzt abrufen'; $bBsiFetch.Width = (Px 110); $bBsiFetch.Height = (Px 30)
+    function New-BarLabel([string]$Text) {
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $Text; $l.AutoSize = $true
+        $l.Margin = New-Object System.Windows.Forms.Padding((Px 12), (Px 8), 0, 0)
+        $l
+    }
+    $cbView = New-Object System.Windows.Forms.ComboBox
+    $cbView.DropDownStyle = 'DropDownList'; $cbView.Width = (Px 190)
+    [void]$cbView.Items.AddRange(@('Relevant fuer Windows-PCs', 'Alle Warnungen'))
+    $cbView.SelectedIndex = 0
+    $cbView.Margin = New-Object System.Windows.Forms.Padding((Px 4), (Px 5), 0, 0)
+    $cbSev = New-Object System.Windows.Forms.ComboBox
+    $cbSev.DropDownStyle = 'DropDownList'; $cbSev.Width = (Px 90)
+    [void]$cbSev.Items.AddRange(@('alle', 'mittel', 'hoch', 'kritisch'))
+    $cbSev.SelectedIndex = 1
+    $cbSev.Margin = New-Object System.Windows.Forms.Padding((Px 4), (Px 5), 0, 0)
+    $chkTask = New-Object System.Windows.Forms.CheckBox
+    $chkTask.Text = 'Taeglich automatisch pruefen und melden'; $chkTask.AutoSize = $true
+    $chkTask.Margin = New-Object System.Windows.Forms.Padding((Px 16), (Px 8), 0, 0)
+    $bBsiFilter = New-Object System.Windows.Forms.Button
+    $bBsiFilter.Text = 'Filter bearbeiten'; $bBsiFilter.Width = (Px 120); $bBsiFilter.Height = (Px 30)
+    $bBsiFilter.Margin = New-Object System.Windows.Forms.Padding((Px 12), (Px 3), 0, 0)
+
+    [void]$bsiBar.Controls.Add($bBsiFetch)
+    [void]$bsiBar.Controls.Add((New-BarLabel 'Anzeigen:'))
+    [void]$bsiBar.Controls.Add($cbView)
+    [void]$bsiBar.Controls.Add((New-BarLabel 'ab Schweregrad:'))
+    [void]$bsiBar.Controls.Add($cbSev)
+    [void]$bsiBar.Controls.Add($chkTask)
+    [void]$bsiBar.Controls.Add($bBsiFilter)
+
+    $bsiInfo = New-Object System.Windows.Forms.Label
+    $bsiInfo.Dock = 'Top'; $bsiInfo.Height = (Px 26)
+    $bsiInfo.Padding = New-Object System.Windows.Forms.Padding((Px 6), (Px 4), 0, 0)
+    $bsiInfo.ForeColor = [System.Drawing.Color]::DimGray
+
+    $bsiLv = New-Object System.Windows.Forms.ListView
+    $bsiLv.Dock = 'Fill'; $bsiLv.View = 'Details'; $bsiLv.FullRowSelect = $true
+    $bsiLv.HideSelection = $false; $bsiLv.MultiSelect = $false
+    [void]$bsiLv.Columns.Add('Datum', (Px 125))
+    [void]$bsiLv.Columns.Add('Schwere', (Px 75))
+    [void]$bsiLv.Columns.Add('Art', (Px 70))
+    [void]$bsiLv.Columns.Add('Produkt', (Px 260))
+    [void]$bsiLv.Columns.Add('Warnung', (Px 520))
+
+    $bsiDesc = New-Object System.Windows.Forms.TextBox
+    $bsiDesc.Dock = 'Bottom'; $bsiDesc.Height = (Px 120); $bsiDesc.Multiline = $true; $bsiDesc.ReadOnly = $true
+    $bsiDesc.ScrollBars = 'Vertical'; $bsiDesc.BackColor = [System.Drawing.Color]::FromArgb(255, 250, 240)
+    $bsiDesc.Text = 'Warnung anklicken fuer Details, Doppelklick oeffnet sie im BSI-Portal.'
+
+    $tabBsi.Controls.Add($bsiLv)
+    $tabBsi.Controls.Add($bsiDesc)
+    $tabBsi.Controls.Add($bsiInfo)
+    $tabBsi.Controls.Add($bsiBar)
+
+    $boldFont = New-Object System.Drawing.Font($bsiLv.Font, [System.Drawing.FontStyle]::Bold)
+
+    $bsiFill = {
+        $cache = Read-BsiCache
+        $f = Get-BsiFilter
+        $min = @{ 'alle' = 0; 'mittel' = 2; 'hoch' = 3; 'kritisch' = 4 }[[string]$cbSev.SelectedItem]
+        $onlyRel = ($cbView.SelectedIndex -eq 0)
+        $inv = [Globalization.CultureInfo]::InvariantCulture
+        $bsiLv.BeginUpdate()
+        $bsiLv.Items.Clear()
+        foreach ($i in $cache.Items) {
+            $rank = Get-BsiRank $i
+            if ($rank -lt $min) { continue }
+            if ($onlyRel -and -not (Test-BsiRelevant $i $f)) { continue }
+            $d = [string]$i.Date
+            try { $d = [datetime]::Parse([string]$i.Date, $inv).ToString('dd.MM.yyyy HH:mm') } catch {}
+            $it = New-Object System.Windows.Forms.ListViewItem($d)
+            [void]$it.SubItems.Add([string]$i.Severity)
+            [void]$it.SubItems.Add([string]$i.Kind)
+            [void]$it.SubItems.Add([string]$i.Product)
+            [void]$it.SubItems.Add([string]$i.Title)
+            $it.Tag = $i
+            if ($rank -ge 4) { $it.ForeColor = [System.Drawing.Color]::DarkRed; $it.Font = $boldFont }
+            elseif ($rank -eq 3) { $it.ForeColor = [System.Drawing.Color]::Firebrick }
+            [void]$bsiLv.Items.Add($it)
+        }
+        $bsiLv.EndUpdate()
+        $lf = 'noch nie'
+        if ($cache.LastFetch) { try { $lf = [datetime]::Parse([string]$cache.LastFetch, $inv).ToString('dd.MM.yyyy HH:mm') } catch {} }
+        $bsiInfo.Text = "Quelle: BSI Warn- und Informationsdienst (WID)   |   zuletzt abgerufen: $lf   |   $($bsiLv.Items.Count) von $($cache.Items.Count) gesammelten Warnungen (letzte $BsiKeepDays Tage) angezeigt"
+        $cut = (Get-Date).AddDays(-7).ToString('s')
+        $imp = @($cache.Items | Where-Object {
+            [string]::CompareOrdinal([string]$_.Date, $cut) -ge 0 -and (Get-BsiRank $_) -ge 3 -and (Test-BsiRelevant $_ $f) }).Count
+        $tabBsi.Text = if ($imp) { "BSI-Warnungen ($imp wichtig)" } else { 'BSI-Warnungen' }
+    }
+
+    $bsiFetch = {
+        param([bool]$Quiet)
+        $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+        $bsiInfo.Text = 'Rufe aktuelle Warnungen beim BSI ab ...'
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            $ch = @(Update-BsiCache)
+            Write-Log "BSI-Warnungen abgerufen: $($ch.Count) neu oder aktualisiert." 'OK'
+        } catch {
+            Write-Log "BSI-Abruf fehlgeschlagen: $($_.Exception.Message)" 'WARN'
+            if (-not $Quiet) {
+                [void][System.Windows.Forms.MessageBox]::Show("Abruf beim BSI fehlgeschlagen:`n$($_.Exception.Message)", $AppName, 'OK', 'Warning')
+            }
+        } finally { $form.Cursor = [System.Windows.Forms.Cursors]::Default }
+        & $bsiFill
+        if ($tabs.SelectedTab -eq $tabBsi) { Set-BsiAllSeen }
+    }
+
+    $bBsiFetch.Add_Click({ & $bsiFetch $false })
+    $cbView.Add_SelectedIndexChanged({ & $bsiFill })
+    $cbSev.Add_SelectedIndexChanged({ & $bsiFill })
+    $bBsiFilter.Add_Click({
+        [void](Get-BsiFilter)   # legt die Datei bei Bedarf an
+        $p = Start-Process -FilePath 'notepad.exe' -ArgumentList "`"$BsiFilterFile`"" -PassThru
+        $p.WaitForExit()
+        & $bsiFill
+    })
+    $bsiLv.Add_SelectedIndexChanged({
+        if ($bsiLv.SelectedItems.Count -gt 0) {
+            $i = $bsiLv.SelectedItems[0].Tag
+            $bsiDesc.Text = "$($i.Product)   -   Schweregrad: $($i.Severity)   -   $($i.Kind)   -   $($i.Id)`r`n`r`n$($i.Title)`r`n$($i.Desc)`r`n`r`nDoppelklick oeffnet die Warnung im BSI-Portal: $($i.Link)"
+        }
+    })
+    $bsiLv.Add_DoubleClick({
+        if ($bsiLv.SelectedItems.Count -gt 0) {
+            $url = [string]$bsiLv.SelectedItems[0].Tag.Link
+            if (-not ($url -like 'https://wid.cert-bund.de/*')) { $url = $BsiPortalUrl }
+            Start-Process $url
+        }
+    })
+    $tabs.Add_SelectedIndexChanged({ if ($tabs.SelectedTab -eq $tabBsi) { Set-BsiAllSeen } })
+
+    $script:TaskToggleBusy = $false
+    $chkTask.Add_CheckedChanged({
+        if ($script:TaskToggleBusy) { return }
+        try {
+            if ($chkTask.Checked) {
+                Install-BsiTask
+                Write-Log "Geplante Aufgabe eingerichtet: taeglich 9:00 Uhr und 5 Minuten nach der Anmeldung ($BsiTaskPath$BsiTaskName)." 'OK'
+            } else {
+                Uninstall-BsiTask
+                Write-Log 'Geplante Aufgabe fuer BSI-Warnungen entfernt.' 'OK'
+            }
+        } catch {
+            Write-Log "Geplante Aufgabe: $($_.Exception.Message)" 'ERR'
+            [void][System.Windows.Forms.MessageBox]::Show("Die geplante Aufgabe konnte nicht geaendert werden:`n$($_.Exception.Message)", $AppName, 'OK', 'Error')
+            $script:TaskToggleBusy = $true; $chkTask.Checked = -not $chkTask.Checked; $script:TaskToggleBusy = $false
+        }
+    })
 
     $refresh = {
         $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
@@ -774,6 +1182,19 @@ function Show-Gui {
         }
         & $refresh
         Write-Log 'Status geprueft. Bereit.'
+
+        # BSI-Warnungen: Zustand der geplanten Aufgabe, Zwischenspeicher anzeigen, bei Bedarf neu abrufen
+        if ($ShowBsi) { $tabs.SelectedTab = $tabBsi }
+        try {
+            $hasTask = [bool](Get-BsiTask)
+            $script:TaskToggleBusy = $true; $chkTask.Checked = $hasTask; $script:TaskToggleBusy = $false
+            if ($hasTask) { Sync-BsiTaskScript }   # Kopie fuer die Aufgabe aktuell halten
+        } catch { $script:TaskToggleBusy = $false }
+        & $bsiFill
+        $last = (Read-BsiCache).LastFetch
+        $stale = $true
+        if ($last) { try { $stale = ((Get-Date) - [datetime]::Parse([string]$last, [Globalization.CultureInfo]::InvariantCulture)).TotalHours -gt 6 } catch {} }
+        if ($stale) { & $bsiFetch $true }
     })
 
     [void]$form.ShowDialog()
@@ -793,6 +1214,11 @@ if ($Status) {
         [pscustomobject]@{ Id = $_.Id; Status = (Get-TweakState $_); Name = $_.Name }
     } | Format-Table -AutoSize
     return
+}
+
+if ($BsiUpdate) {
+    try { Invoke-BsiCheck $Notify.IsPresent; exit 0 }
+    catch { Write-Host "BSI-Abruf fehlgeschlagen: $($_.Exception.Message)" -ForegroundColor Red; exit 1 }
 }
 
 if ($Restore) {
